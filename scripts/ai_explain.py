@@ -1,12 +1,13 @@
 """Read scanner reports, ask Gemini to explain them, write reports/ai_report.md."""
 import json
 import os
+import time
 from pathlib import Path
 
 import requests
 
 REPORTS = Path("reports")
-MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+MODEL = os.environ.get("GEMINI_MODEL", "gemini-flash-lite-latest")
 API_KEY = os.environ.get("GEMINI_API_KEY")
 
 
@@ -70,6 +71,11 @@ def should_fail(findings):
     return any(f["severity"].upper() in ("HIGH", "CRITICAL") for f in findings)
 
 
+# Models to try, in order (duplicates removed, order kept)
+MODELS = list(dict.fromkeys([MODEL, "gemini-flash-lite-latest", "gemini-flash-latest", "gemini-3.5-flash"]))
+RETRY_CODES = (429, 500, 502, 503, 504)     # "busy" or "try again" answers from Google
+
+
 def ask_gemini(findings):
     prompt = (
         "You are a friendly security teacher. Below are findings from an automated scan.\n"
@@ -80,15 +86,25 @@ def ask_gemini(findings):
         "Use short markdown. Do not invent findings.\n\n"
         + json.dumps(findings[:25], indent=2)
     )
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent"
-    response = requests.post(
-        url,
-        headers={"x-goog-api-key": API_KEY, "Content-Type": "application/json"},
-        json={"contents": [{"parts": [{"text": prompt}]}]},
-        timeout=60,
-    )
-    response.raise_for_status()
-    return response.json()["candidates"][0]["content"]["parts"][0]["text"]
+    last_error = "no model tried"
+    for model in MODELS:                                   # go through the models one by one
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        for attempt in range(3):                           # up to 3 tries per model
+            response = requests.post(
+                url,
+                headers={"x-goog-api-key": API_KEY, "Content-Type": "application/json"},
+                json={"contents": [{"parts": [{"text": prompt}]}]},
+                timeout=60,
+            )
+            if response.status_code == 200:                # success: join all text parts of the answer
+                parts = response.json()["candidates"][0]["content"]["parts"]
+                return "".join(part.get("text", "") for part in parts)
+            last_error = f"{model}: HTTP {response.status_code}"
+            if response.status_code in RETRY_CODES:        # Google is busy: wait, then try again
+                time.sleep(3 * (attempt + 1))              # waits 3, 6, 9 seconds
+                continue
+            break                                          # 404 or similar: give up on this model, try the next
+    raise RuntimeError(last_error)                         # every model failed
 
 
 def main():

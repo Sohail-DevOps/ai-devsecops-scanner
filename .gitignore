@@ -3,3 +3,4 @@ __pycache__/
 reports/
 .env
 .pytest_cache/
+app/data/

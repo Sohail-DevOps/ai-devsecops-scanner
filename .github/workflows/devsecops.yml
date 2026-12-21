@@ -1,5 +1,6 @@
 name: AI DevSecOps Pipeline
 
+# When the pipeline runs
 on:
   push:
     branches: [main]
@@ -11,65 +12,80 @@ permissions:
   pull-requests: write
 
 jobs:
-  security-scan:
+  # Stage 1: run the tests
+  test:
+    name: 1. Test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+      - run: pip install -r app/requirements.txt pytest
+      - run: python -m pytest -q
 
-      - name: Install Python tools
-        run: pip install -r app/requirements.txt bandit pip-audit requests pytest
-
-      - name: Run tests
-        run: python -m pytest -q
-
+  # Stage 2: run the 4 scanners and save their raw results
+  scan:
+    name: 2. Security scan
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -r app/requirements.txt bandit pip-audit
       - name: Install Gitleaks and Trivy
         run: |
           curl -sSL https://github.com/gitleaks/gitleaks/releases/download/v8.18.4/gitleaks_8.18.4_linux_x64.tar.gz | tar -xz gitleaks
           sudo mv gitleaks /usr/local/bin/
           curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sudo sh -s -- -b /usr/local/bin v0.77.0
-          trivy --version
-          gitleaks version
-
       - name: Scan for secrets (Gitleaks)
         run: |
           mkdir -p reports
           gitleaks detect --no-git --source . --config .gitleaks.toml --redact \
             --report-format json --report-path reports/gitleaks.json --exit-code 0 --no-banner
-
       - name: Scan code (Bandit)
         run: bandit -r app -f json -o reports/bandit.json -q || true
-
       - name: Scan libraries (pip-audit)
         run: pip-audit -r app/requirements.txt -f json -o reports/pip-audit.json || true
-
       - name: Build image and scan it (Trivy)
         run: |
           docker build -t ai-devsecops-scanner:scan .
           trivy image --format json --output reports/trivy.json \
             --severity HIGH,CRITICAL --ignore-unfixed ai-devsecops-scanner:scan
+      - uses: actions/upload-artifact@v4
+        with:
+          name: raw-reports
+          path: reports/
 
+  # Stage 3: AI explains the results
+  explain:
+    name: 3. AI explain
+    needs: scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install requests
+      - uses: actions/download-artifact@v4
+        with:
+          name: raw-reports
+          path: reports
       - name: AI explanation
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: python scripts/ai_explain.py
-
       - name: Show report on the run page
-        if: always()
         run: cat reports/ai_report.md >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Save reports
-        if: always()
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
           name: security-reports
           path: reports/
-
       - name: Comment on pull request
-        if: always() && github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request'
         uses: actions/github-script@v7
         with:
           script: |
@@ -82,26 +98,43 @@ jobs:
               body: body,
             });
 
-      - name: Security gate
-        run: |
-          if grep -q FAIL reports/gate.txt; then
-            echo "Security gate FAILED: HIGH or CRITICAL problems found"
+  # Stage 4: stop here unless the result is PASS
+  gate:
+    name: 4. Security gate
+    needs: explain
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: security-reports
+          path: reports
+      - run: |
+          if ! grep -qx PASS reports/gate.txt; then
+            echo "Security gate FAILED"
             exit 1
           fi
           echo "Security gate passed"
 
+  # Stage 5: put the app online (only for pushes to main)
   deploy:
-    needs: security-scan
+    name: 5. Deploy
+    needs: gate
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
+      - uses: actions/download-artifact@v4
+        with:
+          name: security-reports
+          path: scan-reports
+      - name: Add scan summary to the app
+        run: |
+          mkdir -p app/data
+          cp scan-reports/summary.json app/data/
       - uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }} 
           password: ${{ secrets.DOCKERHUB_TOKEN }}
-
       - uses: docker/build-push-action@v6
         with:
           context: .
@@ -109,7 +142,6 @@ jobs:
           tags: |
             ${{ secrets.DOCKERHUB_USERNAME }}/ai-devsecops-scanner:latest
             ${{ secrets.DOCKERHUB_USERNAME }}/ai-devsecops-scanner:${{ github.sha }}
-
       - name: Trigger Render deploy
         env:
           HOOK: ${{ secrets.RENDER_DEPLOY_HOOK }}

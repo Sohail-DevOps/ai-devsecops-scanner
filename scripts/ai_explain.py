@@ -1,0 +1,133 @@
+"""Read scanner reports, ask Gemini to explain them, write reports/ai_report.md."""
+import json
+import os
+from pathlib import Path
+
+import requests
+
+REPORTS = Path("reports")
+MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+API_KEY = os.environ.get("GEMINI_API_KEY")
+
+
+def load(name):
+    path = REPORTS / name
+    if not path.exists() or path.stat().st_size == 0:
+        return None
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def collect():
+    findings = []
+
+    for item in load("gitleaks.json") or []:
+        findings.append({
+            "tool": "Gitleaks",
+            "severity": "HIGH",
+            "title": item.get("Description", "Secret found"),
+            "where": f'{item.get("File")}:{item.get("StartLine")}',
+            "detail": "A secret value was found in the code.",
+        })
+
+    bandit = load("bandit.json") or {}
+    for item in bandit.get("results", []):
+        findings.append({
+            "tool": "Bandit",
+            "severity": item["issue_severity"],
+            "title": f'{item["test_id"]} {item["test_name"]}',
+            "where": f'{item["filename"]}:{item["line_number"]}',
+            "detail": item["issue_text"],
+        })
+
+    audit = load("pip-audit.json") or {}
+    for dep in audit.get("dependencies", []):
+        for vuln in dep.get("vulns", []):
+            fixes = ", ".join(vuln.get("fix_versions", [])) or "none yet"
+            findings.append({
+                "tool": "pip-audit",
+                "severity": "HIGH",
+                "title": f'{dep["name"]} {dep["version"]} - {vuln["id"]}',
+                "where": "app/requirements.txt",
+                "detail": f"Fixed in versions: {fixes}",
+            })
+
+    trivy = load("trivy.json") or {}
+    for result in trivy.get("Results", []):
+        for vuln in result.get("Vulnerabilities") or []:
+            findings.append({
+                "tool": "Trivy",
+                "severity": vuln.get("Severity", "UNKNOWN"),
+                "title": f'{vuln["VulnerabilityID"]} in {vuln["PkgName"]} {vuln["InstalledVersion"]}',
+                "where": result.get("Target", ""),
+                "detail": f'Fixed in: {vuln.get("FixedVersion", "n/a")}',
+            })
+
+    return findings
+
+
+def should_fail(findings):
+    return any(f["severity"].upper() in ("HIGH", "CRITICAL") for f in findings)
+
+
+def ask_gemini(findings):
+    prompt = (
+        "You are a friendly security teacher. Below are findings from an automated scan.\n"
+        "Explain in very simple words, grouped by problem: "
+        "1) what the problem is, 2) why it is dangerous, "
+        "3) exactly how to fix it, with a short code or command example.\n"
+        "End with a risk score from 1 to 10 and a one-line verdict.\n"
+        "Use short markdown. Do not invent findings.\n\n"
+        + json.dumps(findings[:25], indent=2)
+    )
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent"
+    response = requests.post(
+        url,
+        headers={"x-goog-api-key": API_KEY, "Content-Type": "application/json"},
+        json={"contents": [{"parts": [{"text": prompt}]}]},
+        timeout=60,
+    )
+    response.raise_for_status()
+    return response.json()["candidates"][0]["content"]["parts"][0]["text"]
+
+
+def main():
+    REPORTS.mkdir(exist_ok=True)
+    findings = collect()
+    failed = should_fail(findings)
+
+    counts = {}
+    for f in findings:
+        counts[f["tool"]] = counts.get(f["tool"], 0) + 1
+
+    lines = [
+        "# AI DevSecOps Report",
+        "",
+        f"**Security gate:** {'FAIL - deploy blocked' if failed else 'PASS'}",
+        "",
+        "| Tool | Findings |",
+        "|---|---|",
+    ]
+    for tool in ["Gitleaks", "Bandit", "pip-audit", "Trivy"]:
+        lines.append(f"| {tool} | {counts.get(tool, 0)} |")
+
+    if findings:
+        if not API_KEY:
+            explanation = "GEMINI_API_KEY is not set, so the AI explanation was skipped."
+        else:
+            try:
+                explanation = ask_gemini(findings)
+            except Exception as err:
+                explanation = f"AI explanation failed ({err}). Raw findings are listed below."
+        lines += ["", "## AI explanation", "", explanation, "", "## Raw findings", ""]
+        lines += [f"- [{f['severity']}] {f['tool']}: {f['title']} ({f['where']})" for f in findings]
+    else:
+        lines += ["", "No problems found. Safe to deploy."]
+
+    (REPORTS / "ai_report.md").write_text("\n".join(lines), encoding="utf-8")
+    (REPORTS / "gate.txt").write_text("FAIL" if failed else "PASS", encoding="utf-8")
+    print(f"Gate: {'FAIL' if failed else 'PASS'} | findings: {len(findings)}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,7 +1,10 @@
 """Read scanner reports, ask Gemini to explain them, write reports/ai_report.md."""
 import json
 import os
+fix/gemini-model
 import time
+from datetime import datetime, timezone
+main
 from pathlib import Path
 
 import requests
@@ -142,6 +145,14 @@ def main():
 
     (REPORTS / "ai_report.md").write_text("\n".join(lines), encoding="utf-8")
     (REPORTS / "gate.txt").write_text("FAIL" if failed else "PASS", encoding="utf-8")
+    summary = {
+        "gate": "FAIL" if failed else "PASS",
+        "total": len(findings),
+        "counts": {t: counts.get(t, 0) for t in ["Gitleaks", "Bandit", "pip-audit", "Trivy"]},
+        "commit": os.environ.get("GITHUB_SHA", "local")[:7],
+        "scanned_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+    }
+    (REPORTS / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(f"Gate: {'FAIL' if failed else 'PASS'} | findings: {len(findings)}")
 
 
